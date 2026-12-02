@@ -570,6 +570,22 @@ function detectFormat(body, contentType) {
 }
 
 // ---------------------------------------------------------------------------
+// XML element name normalizer
+//
+// Legacy PHP only recognizes lowercase XML element names. Normalize all
+// element names to lowercase before sending to either API so that camelCase
+// or uppercase names in the input CSV are always processed correctly.
+// Attribute names and attribute values are left unchanged.
+// ---------------------------------------------------------------------------
+
+function lowercaseXmlElementNames(xml) {
+  if (!xml) return xml;
+  return xml
+    .replace(/<([A-Za-z][A-Za-z0-9_:.-]*)(\s|>|\/)/g, (_, name, rest) => `<${name.toLowerCase()}${rest}`)
+    .replace(/<\/([A-Za-z][A-Za-z0-9_:.-]*)\s*>/g,    (_, name)       => `</${name.toLowerCase()}>`);
+}
+
+// ---------------------------------------------------------------------------
 // Process a single test row
 // Returns array of result rows for the output CSV
 // ---------------------------------------------------------------------------
@@ -590,9 +606,11 @@ async function processRow(row) {
     http_status_adapter: ''
   };
 
+  const normalizedXml = lowercaseXmlElementNames(xml_body);
+
   const [legacyResult, adapterResult] = await Promise.all([
-    callApi(legacyUrl,  xml_body, API_KEY, 'LEGACY'),
-    callApi(adapterUrl, xml_body, API_KEY, 'ADAPTER')
+    callApi(legacyUrl,  normalizedXml, API_KEY, 'LEGACY'),
+    callApi(adapterUrl, normalizedXml, API_KEY, 'ADAPTER')
   ]);
 
   testMeta.http_status_legacy  = legacyResult.status  ?? 'NETWORK_ERROR';

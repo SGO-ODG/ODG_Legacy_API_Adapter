@@ -65,6 +65,9 @@ const NAME_COMPARE_LEN = isNaN(NAME_COMPARE_RAW) || NAME_COMPARE_RAW <= 0 ? null
 const VARIANCE_THRESHOLD_RAW = parseFloat(process.env.CALC_VARIANCE_THRESHOLD || '');
 const VARIANCE_THRESHOLD = isNaN(VARIANCE_THRESHOLD_RAW) || VARIANCE_THRESHOLD_RAW < 0 ? null : VARIANCE_THRESHOLD_RAW;
 
+const SCORE_THRESHOLD_RAW = parseFloat(process.env.CALC_SCORE_THRESHOLD || '');
+const SCORE_THRESHOLD = isNaN(SCORE_THRESHOLD_RAW) || SCORE_THRESHOLD_RAW < 0 ? null : SCORE_THRESHOLD_RAW;
+
 const missing = [
   !LEGACY_BASE  && 'LEGACY_API_BASE_URL',
   !ADAPTER_BASE && 'ADAPTER_API_BASE_URL',
@@ -378,11 +381,9 @@ function isUrlField(path) {
 // Variance threshold check
 //
 // Returns true when a numeric diff on a threshold-eligible path falls within
-// CALC_VARIANCE_THRESHOLD.  Eligible paths (XML prefix "root." and JSON
-// unprefixed form are both matched):
-//   - riskassessment.score
-//   - adjustedduration.<tier>.days  (bp / cp95 / cp100)
-//   - adjustedsummaryguidelines.<any child path>
+// the configured threshold.  Thresholds and eligible paths:
+//   - CALC_SCORE_THRESHOLD    — riskassessment.score
+//   - CALC_VARIANCE_THRESHOLD — adjustedduration.<tier>.days, adjustedsummaryguidelines.*
 // ---------------------------------------------------------------------------
 
 const THRESHOLD_SCORE_PATHS = new Set([
@@ -391,19 +392,21 @@ const THRESHOLD_SCORE_PATHS = new Set([
 ]);
 
 function isWithinThreshold(path, legacyValue, adapterValue) {
-  if (VARIANCE_THRESHOLD === null) return false;
-
-  const eligible =
-    THRESHOLD_SCORE_PATHS.has(path) ||
-    /^(root\.)?adjustedduration\.[^.]+\.days$/.test(path) ||
-    /^(root\.)?adjustedsummaryguidelines\..+/.test(path);
-
-  if (!eligible) return false;
-
   const lNum = parseFloat(legacyValue);
   const aNum = parseFloat(adapterValue);
   if (isNaN(lNum) || isNaN(aNum)) return false;
 
+  if (SCORE_THRESHOLD !== null && THRESHOLD_SCORE_PATHS.has(path)) {
+    return Math.abs(lNum - aNum) <= SCORE_THRESHOLD;
+  }
+
+  if (VARIANCE_THRESHOLD === null) return false;
+
+  const eligible =
+    /^(root\.)?adjustedduration\.[^.]+\.days$/.test(path) ||
+    /^(root\.)?adjustedsummaryguidelines\..+/.test(path);
+
+  if (!eligible) return false;
   return Math.abs(lNum - aNum) <= VARIANCE_THRESHOLD;
 }
 
@@ -560,6 +563,22 @@ async function callApi(url, xmlBody, apiKey, label) {
 }
 
 // ---------------------------------------------------------------------------
+// XML element name normalizer
+//
+// Legacy PHP only recognizes lowercase XML element names. Normalize all
+// element names to lowercase before sending to either API so that camelCase
+// or uppercase names in the input CSV are always processed correctly.
+// Attribute names and attribute values are left unchanged.
+// ---------------------------------------------------------------------------
+
+function lowercaseXmlElementNames(xml) {
+  if (!xml) return xml;
+  return xml
+    .replace(/<([A-Za-z][A-Za-z0-9_:.-]*)(\s|>|\/)/g, (_, name, rest) => `<${name.toLowerCase()}${rest}`)
+    .replace(/<\/([A-Za-z][A-Za-z0-9_:.-]*)\s*>/g,    (_, name)       => `</${name.toLowerCase()}>`);
+}
+
+// ---------------------------------------------------------------------------
 // Process a single test row
 // Returns array of result rows for the output CSV
 // ---------------------------------------------------------------------------
@@ -579,9 +598,11 @@ async function processRow(row) {
     http_status_adapter: '',
   };
 
+  const normalizedXml = lowercaseXmlElementNames(xml_body);
+
   const [legacyResult, adapterResult] = await Promise.all([
-    callApi(legacyUrl,  xml_body, API_KEY, 'LEGACY'),
-    callApi(adapterUrl, xml_body, API_KEY, 'ADAPTER'),
+    callApi(legacyUrl,  normalizedXml, API_KEY, 'LEGACY'),
+    callApi(adapterUrl, normalizedXml, API_KEY, 'ADAPTER'),
   ]);
 
   testMeta.http_status_legacy  = legacyResult.status  ?? 'NETWORK_ERROR';
@@ -700,8 +721,9 @@ async function processRow(row) {
     const procSummaryDetail = !fnolDetail && discrepancy_type === 'EXPECTED_DIFF' && ADAPTER_EXTRA_PATTERNS.some(re => re.test(diff.path))
       ? `Expected diff (adapter procsummary): adapter returns procsummary for CPT code that legacy omits — legacy="${truncate(diff.legacyValue, 80)}" adapter="${truncate(diff.adapterValue, 80)}"`
       : null;
+    const appliedThreshold = THRESHOLD_SCORE_PATHS.has(diff.path) ? SCORE_THRESHOLD : VARIANCE_THRESHOLD;
     const thresholdDetail = discrepancy_type === 'WITHIN_THRESHOLD'
-      ? `Within threshold (diff=${Math.abs(parseFloat(diff.legacyValue) - parseFloat(diff.adapterValue)).toFixed(4)}, threshold=±${VARIANCE_THRESHOLD}): legacy="${diff.legacyValue}" adapter="${diff.adapterValue}"`
+      ? `Within threshold (diff=${Math.abs(parseFloat(diff.legacyValue) - parseFloat(diff.adapterValue)).toFixed(4)}, threshold=±${appliedThreshold}): legacy="${diff.legacyValue}" adapter="${diff.adapterValue}"`
       : null;
     const detail = diff.emptyVsResults
       ? `One side returned no items at "${diff.path}": legacy="${diff.legacyValue}" adapter="${diff.adapterValue}"`
@@ -756,7 +778,8 @@ async function main() {
   if (DEBUG)                    console.log(`  Mode:              DEBUG (raw responses printed)`);
   if (SKIP_URLS)                console.log(`  URL compare:       DISABLED for odgurl and deeplinkurl fields (CALC_SKIP_URL_COMPARE=Y)`);
   if (NAME_COMPARE_LEN)         console.log(`  Name compare:      first ${NAME_COMPARE_LEN} characters only (CALC_NAME_COMPARE_LENGTH=${NAME_COMPARE_LEN})`);
-  if (VARIANCE_THRESHOLD !== null) console.log(`  Variance threshold: ±${VARIANCE_THRESHOLD} for riskassessment.score, adjustedduration days, and adjustedsummaryguidelines values (CALC_VARIANCE_THRESHOLD=${VARIANCE_THRESHOLD})`);
+  if (SCORE_THRESHOLD !== null)    console.log(`  Score threshold:    ±${SCORE_THRESHOLD} for riskassessment.score (CALC_SCORE_THRESHOLD=${SCORE_THRESHOLD})`);
+  if (VARIANCE_THRESHOLD !== null) console.log(`  Variance threshold: ±${VARIANCE_THRESHOLD} for adjustedduration days and adjustedsummaryguidelines values (CALC_VARIANCE_THRESHOLD=${VARIANCE_THRESHOLD})`);
   console.log();
 
   if (!fs.existsSync(inputFile)) {

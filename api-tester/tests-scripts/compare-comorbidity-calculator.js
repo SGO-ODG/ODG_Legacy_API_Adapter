@@ -34,6 +34,12 @@
  *   CALC_SKIP_URL_COMPARE=Y   When set to 'Y', skip comparison of odgurl and
  *                             deeplinkurl fields (useful when adapter generates
  *                             slightly different URL parameter ordering)
+ *   CALC_VARIANCE_THRESHOLD   Numeric tolerance for riskassessment.score,
+ *                             adjustedduration.*.days, and adjustedsummaryguidelines.*
+ *                             fields; diffs within ±N are tagged WITHIN_THRESHOLD
+ *   CALC_MAG_VOL_THRESHOLD    Numeric tolerance for riskassessment.magnitude and
+ *                             riskassessment.volatility; diffs within ±N are tagged
+ *                             WITHIN_THRESHOLD (independent of CALC_VARIANCE_THRESHOLD)
  *
  * Dependencies (already in root node_modules):
  *   axios, fast-xml-parser, dotenv
@@ -64,6 +70,12 @@ const NAME_COMPARE_LEN = isNaN(NAME_COMPARE_RAW) || NAME_COMPARE_RAW <= 0 ? null
 
 const VARIANCE_THRESHOLD_RAW = parseFloat(process.env.CALC_VARIANCE_THRESHOLD || '');
 const VARIANCE_THRESHOLD = isNaN(VARIANCE_THRESHOLD_RAW) || VARIANCE_THRESHOLD_RAW < 0 ? null : VARIANCE_THRESHOLD_RAW;
+
+const SCORE_THRESHOLD_RAW = parseFloat(process.env.CALC_SCORE_THRESHOLD || '');
+const SCORE_THRESHOLD = isNaN(SCORE_THRESHOLD_RAW) || SCORE_THRESHOLD_RAW < 0 ? null : SCORE_THRESHOLD_RAW;
+
+const MAG_VOL_THRESHOLD_RAW = parseFloat(process.env.CALC_MAG_VOL_THRESHOLD || '');
+const MAG_VOL_THRESHOLD = isNaN(MAG_VOL_THRESHOLD_RAW) || MAG_VOL_THRESHOLD_RAW < 0 ? null : MAG_VOL_THRESHOLD_RAW;
 
 const missing = [
   !LEGACY_BASE  && 'LEGACY_API_BASE_URL',
@@ -236,6 +248,55 @@ function deepNormalize(val) {
   return val;
 }
 
+// Extract the set of ICD code strings from a parsed comorbidity response.
+// Handles both XML-wrapped (root.icdcodes.icdcode[]) and JSON-unwrapped
+// (icdcodes.icdcode[]) structures.  Each element may be an object with an
+// `icdcode` sub-field or a plain string.  Codes are upper-cased for comparison.
+function extractIcdCodeSet(parsed) {
+  const node = parsed?.root?.icdcodes ?? parsed?.icdcodes;
+  if (!node) return new Set();
+  const raw = node.icdcode;
+  if (raw == null) return new Set();
+  const arr = Array.isArray(raw) ? raw : [raw];
+  const codes = new Set();
+  for (const item of arr) {
+    // Each icdcode element is an object: { code: "X.XX", name: "...", stcode: "" }
+    // The array key in the XML is "icdcode" but the inner code field is "code".
+    // Fall back to item.icdcode for any variant structure, then bare string.
+    const code = item && typeof item === 'object' ? (item.code ?? item.icdcode) : item;
+    if (code != null) codes.add(String(code).toUpperCase());
+  }
+  return codes;
+}
+
+// Return a copy of adapterParsed with any icdcode entries removed that are not
+// present in legacyParsed.  ODG v1.2 may return additional Z-codes and external
+// cause codes that the legacy PHP API filtered out.  Removing adapter-only codes
+// before normalization prevents array-index shifts from generating false
+// CONTENT_MISMATCH rows for the codes that ARE shared between the two sides.
+function filterAdapterExtraIcdCodes(adapterParsed, legacyParsed) {
+  const legacyCodes = extractIcdCodeSet(legacyParsed);
+  if (legacyCodes.size === 0) return adapterParsed;
+
+  const filterNode = (icdcodesNode) => {
+    if (!icdcodesNode?.icdcode) return icdcodesNode;
+    const arr = Array.isArray(icdcodesNode.icdcode) ? icdcodesNode.icdcode : [icdcodesNode.icdcode];
+    const filtered = arr.filter(item => {
+      const code = item && typeof item === 'object' ? (item.code ?? item.icdcode) : item;
+      return code != null && legacyCodes.has(String(code).toUpperCase());
+    });
+    return { ...icdcodesNode, icdcode: filtered.length === 1 ? filtered[0] : filtered };
+  };
+
+  if (adapterParsed?.root?.icdcodes) {
+    return { ...adapterParsed, root: { ...adapterParsed.root, icdcodes: filterNode(adapterParsed.root.icdcodes) } };
+  }
+  if (adapterParsed?.icdcodes) {
+    return { ...adapterParsed, icdcodes: filterNode(adapterParsed.icdcodes) };
+  }
+  return adapterParsed;
+}
+
 // ---------------------------------------------------------------------------
 // Known non-breaking paths
 //
@@ -325,7 +386,7 @@ function isExpectedDiff(path, legacyValue, adapterValue, context) {
   // is present. When legacy has duration alerts (all EXPECTED_DIFF), treat the
   // alertdesc diff as EXPECTED_DIFF too. If legacy has alertdesc but no duration
   // alerts, fall through to CONTENT_MISMATCH.
-  if (/^(root\.)?alertdesc$/.test(path) && legacyValue !== '') {
+  if (/^(root\.)?alertdesc(\..*)?$/.test(path) && legacyValue !== '') {
     // adapterValue is '' when the diff walker sees a plain missing field on both sides.
     // When legacy returns an alertdesc object {yellow:…} and adapter has no alertdesc
     // key at all, compareContent hits the type-mismatch branch and formats the value as
@@ -363,11 +424,18 @@ function isUrlField(path) {
 // Variance threshold check
 //
 // Returns true when a numeric diff on a threshold-eligible path falls within
-// CALC_VARIANCE_THRESHOLD.  Eligible paths (XML prefix "root." and JSON
-// unprefixed form are both matched):
+// the configured threshold for that path group.
+//
+// CALC_SCORE_THRESHOLD — eligible paths:
 //   - riskassessment.score
+//
+// CALC_VARIANCE_THRESHOLD — eligible paths:
 //   - adjustedduration.<tier>.days  (bp / cp95 / cp100)
 //   - adjustedsummaryguidelines.<any child path>
+//
+// CALC_MAG_VOL_THRESHOLD — eligible paths:
+//   - riskassessment.magnitude
+//   - riskassessment.volatility
 // ---------------------------------------------------------------------------
 
 const THRESHOLD_SCORE_PATHS = new Set([
@@ -375,19 +443,33 @@ const THRESHOLD_SCORE_PATHS = new Set([
   'riskassessment.score',
 ]);
 
+const THRESHOLD_MAG_VOL_PATHS = new Set([
+  'root.riskassessment.magnitude',
+  'riskassessment.magnitude',
+  'root.riskassessment.volatility',
+  'riskassessment.volatility',
+]);
+
 function isWithinThreshold(path, legacyValue, adapterValue) {
+  const lNum = parseFloat(legacyValue);
+  const aNum = parseFloat(adapterValue);
+  if (isNaN(lNum) || isNaN(aNum)) return false;
+
+  if (SCORE_THRESHOLD !== null && THRESHOLD_SCORE_PATHS.has(path)) {
+    return Math.abs(lNum - aNum) <= SCORE_THRESHOLD;
+  }
+
+  if (MAG_VOL_THRESHOLD !== null && THRESHOLD_MAG_VOL_PATHS.has(path)) {
+    return Math.abs(lNum - aNum) <= MAG_VOL_THRESHOLD;
+  }
+
   if (VARIANCE_THRESHOLD === null) return false;
 
   const eligible =
-    THRESHOLD_SCORE_PATHS.has(path) ||
     /^(root\.)?adjustedduration\.[^.]+\.days$/.test(path) ||
     /^(root\.)?adjustedsummaryguidelines\..+/.test(path);
 
   if (!eligible) return false;
-
-  const lNum = parseFloat(legacyValue);
-  const aNum = parseFloat(adapterValue);
-  if (isNaN(lNum) || isNaN(aNum)) return false;
 
   return Math.abs(lNum - aNum) <= VARIANCE_THRESHOLD;
 }
@@ -512,6 +594,22 @@ function detectFormat(body, contentType) {
 }
 
 // ---------------------------------------------------------------------------
+// XML element name normalizer
+//
+// Legacy PHP only recognizes lowercase XML element names. Normalize all
+// element names to lowercase before sending to either API so that camelCase
+// or uppercase names in the input CSV are always processed correctly.
+// Attribute names and attribute values are left unchanged.
+// ---------------------------------------------------------------------------
+
+function lowercaseXmlElementNames(xml) {
+  if (!xml) return xml;
+  return xml
+    .replace(/<([A-Za-z][A-Za-z0-9_:.-]*)(\s|>|\/)/g, (_, name, rest) => `<${name.toLowerCase()}${rest}`)
+    .replace(/<\/([A-Za-z][A-Za-z0-9_:.-]*)\s*>/g,    (_, name)       => `</${name.toLowerCase()}>`);
+}
+
+// ---------------------------------------------------------------------------
 // HTTP POST — returns { status, body, contentType, error }
 // ---------------------------------------------------------------------------
 
@@ -564,9 +662,11 @@ async function processRow(row) {
     http_status_adapter: '',
   };
 
+  const normalizedXml = lowercaseXmlElementNames(xml_body);
+
   const [legacyResult, adapterResult] = await Promise.all([
-    callApi(legacyUrl,  xml_body, API_KEY, 'LEGACY'),
-    callApi(adapterUrl, xml_body, API_KEY, 'ADAPTER'),
+    callApi(legacyUrl,  normalizedXml, API_KEY, 'LEGACY'),
+    callApi(adapterUrl, normalizedXml, API_KEY, 'ADAPTER'),
   ]);
 
   testMeta.http_status_legacy  = legacyResult.status  ?? 'NETWORK_ERROR';
@@ -652,10 +752,15 @@ async function processRow(row) {
     return results;
   }
 
+  // Remove adapter-only ICD codes before normalization so that extra Z-codes and
+  // external cause codes returned by ODG v1.2 (but absent in legacy) do not shift
+  // array indices and cause false CONTENT_MISMATCH rows on the shared codes.
+  const adapterFiltered = filterAdapterExtraIcdCodes(adapterParsed, legacyParsed);
+
   // Sort any arrays canonically before comparison to avoid false positives
   // from ordering differences in icdcodes / procsummary arrays (full output)
   const legacyNormalized  = deepNormalize(legacyParsed);
-  const adapterNormalized = deepNormalize(adapterParsed);
+  const adapterNormalized = deepNormalize(adapterFiltered);
 
   // Detect whether the adapter response contains FNOL-mapped ICD codes.
   // When true, diffs on fnolcodes paths and score/duration fields are EXPECTED_DIFF
@@ -684,8 +789,11 @@ async function processRow(row) {
     const procSummaryDetail = !fnolDetail && discrepancy_type === 'EXPECTED_DIFF' && ADAPTER_EXTRA_PATTERNS.some(re => re.test(diff.path))
       ? `Expected diff (adapter procsummary): adapter returns procsummary for CPT code that legacy omits — legacy="${truncate(diff.legacyValue, 80)}" adapter="${truncate(diff.adapterValue, 80)}"`
       : null;
+    const appliedThreshold = THRESHOLD_MAG_VOL_PATHS.has(diff.path) ? MAG_VOL_THRESHOLD
+      : THRESHOLD_SCORE_PATHS.has(diff.path) ? SCORE_THRESHOLD
+      : VARIANCE_THRESHOLD;
     const thresholdDetail = discrepancy_type === 'WITHIN_THRESHOLD'
-      ? `Within threshold (diff=${Math.abs(parseFloat(diff.legacyValue) - parseFloat(diff.adapterValue)).toFixed(4)}, threshold=±${VARIANCE_THRESHOLD}): legacy="${diff.legacyValue}" adapter="${diff.adapterValue}"`
+      ? `Within threshold (diff=${Math.abs(parseFloat(diff.legacyValue) - parseFloat(diff.adapterValue)).toFixed(4)}, threshold=±${appliedThreshold}): legacy="${diff.legacyValue}" adapter="${diff.adapterValue}"`
       : null;
     const detail = diff.emptyVsResults
       ? `One side returned no items at "${diff.path}": legacy="${diff.legacyValue}" adapter="${diff.adapterValue}"`
@@ -740,7 +848,9 @@ async function main() {
   if (DEBUG)                    console.log(`  Mode:              DEBUG (raw responses printed)`);
   if (SKIP_URLS)                console.log(`  URL compare:       DISABLED for odgurl and deeplinkurl fields (CALC_SKIP_URL_COMPARE=Y)`);
   if (NAME_COMPARE_LEN)         console.log(`  Name compare:      first ${NAME_COMPARE_LEN} characters only (CALC_NAME_COMPARE_LENGTH=${NAME_COMPARE_LEN})`);
-  if (VARIANCE_THRESHOLD !== null) console.log(`  Variance threshold: ±${VARIANCE_THRESHOLD} for riskassessment.score, adjustedduration days, and adjustedsummaryguidelines values (CALC_VARIANCE_THRESHOLD=${VARIANCE_THRESHOLD})`);
+  if (SCORE_THRESHOLD !== null)    console.log(`  Score threshold:    ±${SCORE_THRESHOLD} for riskassessment.score (CALC_SCORE_THRESHOLD=${SCORE_THRESHOLD})`);
+  if (VARIANCE_THRESHOLD !== null) console.log(`  Variance threshold: ±${VARIANCE_THRESHOLD} for adjustedduration days and adjustedsummaryguidelines values (CALC_VARIANCE_THRESHOLD=${VARIANCE_THRESHOLD})`);
+  if (MAG_VOL_THRESHOLD !== null)  console.log(`  Mag/vol threshold:  ±${MAG_VOL_THRESHOLD} for riskassessment.magnitude and riskassessment.volatility (CALC_MAG_VOL_THRESHOLD=${MAG_VOL_THRESHOLD})`);
   console.log();
 
   if (!fs.existsSync(inputFile)) {
